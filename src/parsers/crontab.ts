@@ -1,3 +1,7 @@
+import type { CronField, HumanizeOptions } from '../errors';
+import { fail, withErrorContext } from '../errors';
+import { splitFields } from '../fields';
+
 interface CronNode {
   raw: string;
   isAny: boolean;
@@ -23,9 +27,29 @@ interface TimePart {
 
 /**
  * 将标准 Linux crontab（5 字段：分 时 日 月 周）表达式转换为中文描述。
+ *
+ * 表达式非法时抛出 CronParseError。
  */
-export function humanizeCrontab(cron: string): string {
-  const tokens = cron.trim().split(' ');
+export function humanizeCrontab(
+  cron: string,
+  options: HumanizeOptions = {},
+): string {
+  return withErrorContext(
+    { cron, parser: 'crontab', formatError: options.formatError },
+    () => parseCrontab(cron),
+  );
+}
+
+function parseCrontab(cron: string): string {
+  const tokens = splitFields(cron);
+  if (tokens.length !== 5) {
+    fail({ kind: 'fieldCount', actual: tokens.length });
+  }
+  // 先校验再翻译，避免非法取值被直接拼进描述（如「每周undefined」）
+  CRONTAB_FIELD_OPTIONS.forEach((fieldOptions, index) => {
+    validateField(tokens[index], fieldOptions);
+  });
+
   const cronStruct = {
     time: {
       minute: compileNode(tokens[0]),
@@ -53,6 +77,86 @@ export function humanizeCrontab(cron: string): string {
   }
 
   return cronStruct.date.text + cronStruct.time.text;
+}
+
+// ---------- 校验：每个字段的片段语法与取值范围 ----------
+
+interface CrontabFieldOptions {
+  field: CronField; // 出错时用于指明是哪个字段
+  min: number;
+  max: number;
+  names?: string[]; // names[i] 对应值 min + i
+}
+
+// 片段：* | 值 | 值-值，可带 /步进；逗号组合的片段逐个校验
+const ITEM_PATTERN =
+  /^(\*|\d+|[A-Za-z]{3})(?:-(\d+|[A-Za-z]{3}))?(?:\/(\d+))?$/;
+
+function validateField(raw: string, options: CrontabFieldOptions): void {
+  for (const item of raw.split(',')) {
+    const match = ITEM_PATTERN.exec(item);
+    if (match === null) {
+      fail({ kind: 'invalidField', field: options.field, raw: item });
+    }
+    const [, startToken, endToken, stepToken] = match;
+    const step = stepToken === undefined ? 1 : Number(stepToken);
+    if (step < 1) {
+      fail({ kind: 'invalidStep', field: options.field, raw: item });
+    }
+    if (startToken === '*') {
+      // 「*/n」覆盖整个定义域，没有需要校验的取值
+      continue;
+    }
+
+    const start = resolveValue(startToken, options);
+    assertInRange(start, options, item);
+    if (endToken === undefined) {
+      continue;
+    }
+
+    const end = resolveValue(endToken, options);
+    assertInRange(end, options, item);
+    if (start > end) {
+      fail({
+        kind: 'invalidRange',
+        field: options.field,
+        raw: item,
+        start,
+        end,
+      });
+    }
+  }
+}
+
+function resolveValue(token: string, options: CrontabFieldOptions): number {
+  if (options.names !== undefined) {
+    const index = options.names.indexOf(token.toUpperCase());
+    if (index >= 0) {
+      return options.min + index;
+    }
+  }
+  const value = Number(token);
+  if (Number.isNaN(value)) {
+    fail({ kind: 'invalidValue', field: options.field, raw: token });
+  }
+  return value;
+}
+
+function assertInRange(
+  value: number,
+  options: CrontabFieldOptions,
+  item: string,
+): void {
+  if (value < options.min || value > options.max) {
+    fail({
+      kind: 'outOfRange',
+      field: options.field,
+      raw: item,
+      value,
+      min: options.min,
+      max: options.max,
+    });
+  }
 }
 
 function compileNode(raw: string): CronNode {
@@ -304,16 +408,8 @@ const dayInWeekNameMap: string[] = [
   '六',
   '日',
 ];
-const dayInWeekMap: RegExp[] = [
-  'SUN',
-  'MON',
-  'TUE',
-  'WED',
-  'THU',
-  'FRI',
-  'SAT',
-].map((x) => new RegExp(x, 'ig'));
-const monthMap: RegExp[] = [
+const DAY_IN_WEEK_NAMES = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+const MONTH_NAMES = [
   'JAN',
   'FEB',
   'MAR',
@@ -326,4 +422,17 @@ const monthMap: RegExp[] = [
   'OCT',
   'NOV',
   'DEC',
-].map((x) => new RegExp(x, 'ig'));
+];
+const dayInWeekMap: RegExp[] = DAY_IN_WEEK_NAMES.map(
+  (x) => new RegExp(x, 'ig'),
+);
+const monthMap: RegExp[] = MONTH_NAMES.map((x) => new RegExp(x, 'ig'));
+
+// 「分 时 日 月 周」各字段的取值范围，顺序与表达式字段一致
+const CRONTAB_FIELD_OPTIONS: CrontabFieldOptions[] = [
+  { field: 'minute', min: 0, max: 59 },
+  { field: 'hour', min: 0, max: 23 },
+  { field: 'dayOfMonth', min: 1, max: 31 },
+  { field: 'month', min: 1, max: 12, names: MONTH_NAMES },
+  { field: 'dayOfWeek', min: 0, max: 7, names: DAY_IN_WEEK_NAMES },
+];

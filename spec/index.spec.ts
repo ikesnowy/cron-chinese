@@ -218,4 +218,19 @@ describe('Linux crontab translation tests', () => {
   it('day in week range stepping over 7', () => {
     expect(humanizeCronInChinese('0 0 * * 5-7/2')).toBe('每周五、日00:00');
   });
+  it('multiple spaces between fields', () => {
+    expect(humanizeCronInChinese('0  0 * * *')).toBe('每日00:00');
+  });
+  it('tabs between fields', () => {
+    expect(humanizeCronInChinese('0\t0 * * *')).toBe('每日00:00');
+  });
+  it('whitespace around and between fields', () => {
+    expect(humanizeCronInChinese('  */15  9-17 * *\t1-5 \n')).toBe(
+      '每周一~周五9-17时的每15分钟',
+    );
+  });
+  it('boundary values of every field', () => {
+    expect(humanizeCronInChinese('59 23 31 12 7')).toBe('12月31日或周日23:59');
+    expect(humanizeCronInChinese('0 0 1 1 0')).toBe('1月1日或周日00:00');
+  });
 });
