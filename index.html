@@ -432,7 +432,7 @@
     '0 30 10 * * ? 2024'
   ];
 
-  // 库按单个空格切分，这里先把空白归一，避免连续空格产生空 token 而崩溃
+  // 空白归一，让示例 chip 的匹配不受空格数量影响（库本身能处理任意空白）
   const normalize = s => s.trim().replace(/\s+/g, ' ');
   // 5~7 个非空白字段：5 个为 crontab，6~7 个为 Quartz
   const isValid = s => /^\S+(\s+\S+){4,6}$/.test(s);

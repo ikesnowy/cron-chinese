@@ -5,6 +5,10 @@
 // 等价表达式（如 MON-TUE,WED-FRI 与 MON-FRI）因此得到一致的输出，
 // 新的表达场景只需往模板里加 case，不受解析顺序影响。
 
+import type { CronField, HumanizeOptions } from '../errors';
+import { fail, withErrorContext } from '../errors';
+import { splitFields } from '../fields';
+
 type ValueKind =
   | 'full' // 覆盖整个定义域（* 或 ?）
   | 'single' // 单值
@@ -29,6 +33,7 @@ interface Field {
 }
 
 interface FieldOptions {
+  field: CronField; // 出错时用于指明是哪个字段
   min: number;
   max: number;
   names?: string[]; // names[i] 对应值 min + i
@@ -75,6 +80,7 @@ const dowRank = (value: number) => DOW_DISPLAY_ORDER.indexOf(value);
 const dowName = (value: number) => `周${DOW_CHARS[value - 1]}`;
 
 const DOW_OPTIONS: FieldOptions = {
+  field: 'dayOfWeek',
   min: 1,
   max: 7,
   names: DOW_NAMES,
@@ -95,28 +101,43 @@ const DOW_OPTIONS: FieldOptions = {
  * - 使用 `?` 表示「不指定」，当「日」或「周」其中之一被指定时，另一个必须用 `?`。
  * - 支持 `L`（最后）、`W`（最近的工作日）、`#`（第几个周几）等扩展语法。
  * - 可选的第 7 个字段为「年」。
+ *
+ * 表达式非法时抛出 CronParseError。
  */
-export function humanizeQuartz(cron: string): string {
-  const tokens = cron.trim().split(/\s+/);
+export function humanizeQuartz(
+  cron: string,
+  options: HumanizeOptions = {},
+): string {
+  return withErrorContext(
+    { cron, parser: 'quartz', formatError: options.formatError },
+    () => parseQuartz(cron),
+  );
+}
+
+function parseQuartz(cron: string): string {
+  const tokens = splitFields(cron);
   if (tokens.length !== 6 && tokens.length !== 7) {
-    throw new Error(
-      `Quartz cron 表达式需要 6 或 7 个字段（秒 分 时 日 月 周 [年]），实际为 ${tokens.length} 个：${cron}`,
-    );
+    fail({ kind: 'fieldCount', actual: tokens.length });
   }
   const [second, minute, hour, dayOfMonth, month, dayOfWeek, year] = tokens;
 
   const time = renderTime(
-    evaluateField(second, { min: 0, max: 59 }),
-    evaluateField(minute, { min: 0, max: 59 }),
-    evaluateField(hour, { min: 0, max: 23 }),
+    evaluateField(second, { field: 'second', min: 0, max: 59 }),
+    evaluateField(minute, { field: 'minute', min: 0, max: 59 }),
+    evaluateField(hour, { field: 'hour', min: 0, max: 23 }),
   );
   const date = renderDate(
     evaluateDayOfMonth(dayOfMonth),
-    evaluateField(month, { min: 1, max: 12, names: MONTH_NAMES }),
+    evaluateField(month, {
+      field: 'month',
+      min: 1,
+      max: 12,
+      names: MONTH_NAMES,
+    }),
     evaluateDayOfWeek(dayOfWeek),
     year === undefined
       ? ANY_FIELD
-      : evaluateField(year, { min: YEAR_MIN, max: YEAR_MAX }),
+      : evaluateField(year, { field: 'year', min: YEAR_MIN, max: YEAR_MAX }),
     time,
   );
   return date + time;
@@ -151,12 +172,12 @@ function expandItem(
 ): { values: number[]; compact: string } {
   const match = ITEM_PATTERN.exec(item);
   if (match === null) {
-    throw new Error(`无法解析 Quartz 字段片段："${item}"`);
+    fail({ kind: 'invalidField', field: options.field, raw: item });
   }
   const [, startToken, endToken, stepToken] = match;
   const step = stepToken === undefined ? 1 : Number(stepToken);
   if (step < 1) {
-    throw new Error(`步进值必须是正整数："${item}"`);
+    fail({ kind: 'invalidStep', field: options.field, raw: item });
   }
 
   let start: number;
@@ -182,7 +203,13 @@ function expandItem(
 
   if (start > end) {
     if (options.wrap !== true) {
-      throw new Error(`区间起点大于终点："${item}"`);
+      fail({
+        kind: 'invalidRange',
+        field: options.field,
+        raw: item,
+        start,
+        end,
+      });
     }
     // 星期字段允许环绕区间：FRI-MON 等价于周五、六、日、一
     const values: number[] = [];
@@ -213,7 +240,7 @@ function resolveToken(token: string, options: FieldOptions): number {
   }
   const value = Number(token);
   if (Number.isNaN(value)) {
-    throw new Error(`无法识别的字段值："${token}"`);
+    fail({ kind: 'invalidValue', field: options.field, raw: token });
   }
   // Quartz 周字段合法取值是 1-7，这里宽容地把 0 也当作周日
   return options.zeroAsSunday === true && value === 0 ? 1 : value;
@@ -225,9 +252,14 @@ function assertInRange(
   item: string,
 ): void {
   if (value < options.min || value > options.max) {
-    throw new Error(
-      `字段值 ${value} 超出范围 [${options.min}, ${options.max}]："${item}"`,
-    );
+    fail({
+      kind: 'outOfRange',
+      field: options.field,
+      raw: item,
+      value,
+      min: options.min,
+      max: options.max,
+    });
   }
 }
 
@@ -250,7 +282,14 @@ function evaluateDayOfMonth(raw: string): DateField {
     if (match !== null) {
       const day = Number(match[1]);
       if (day < 1 || day > 31) {
-        throw new Error(`「日」字段取值超出范围 [1, 31]："${item}"`);
+        fail({
+          kind: 'outOfRange',
+          field: 'dayOfMonth',
+          raw: item,
+          value: day,
+          min: 1,
+          max: 31,
+        });
       }
       specials.push(`距离${day}日最近的工作日`);
       continue;
@@ -261,7 +300,11 @@ function evaluateDayOfMonth(raw: string): DateField {
     field:
       items.length === 0
         ? ANY_FIELD
-        : evaluateField(items.join(','), { min: 1, max: 31 }),
+        : evaluateField(items.join(','), {
+            field: 'dayOfMonth',
+            min: 1,
+            max: 31,
+          }),
     specials,
   };
 }
@@ -283,7 +326,13 @@ function evaluateDayOfWeek(raw: string): DateField {
       const day = quartzDowValue(Number(nth[1]), item);
       const ordinal = Number(nth[2]);
       if (ordinal < 1 || ordinal > 5) {
-        throw new Error(`「第几个周几」的序数取值范围是 [1, 5]："${item}"`);
+        fail({
+          kind: 'invalidOrdinal',
+          raw: item,
+          value: ordinal,
+          min: 1,
+          max: 5,
+        });
       }
       specials.push(`第${ordinal}个${dowName(day)}`);
       continue;
@@ -309,7 +358,14 @@ function evaluateDayOfWeek(raw: string): DateField {
 function quartzDowValue(value: number, item: string): number {
   const day = value === 0 ? 1 : value;
   if (day < 1 || day > 7) {
-    throw new Error(`「周」字段取值超出范围 [1, 7]："${item}"`);
+    fail({
+      kind: 'outOfRange',
+      field: 'dayOfWeek',
+      raw: item,
+      value: day,
+      min: 1,
+      max: 7,
+    });
   }
   return day;
 }
